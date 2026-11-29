@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <strings.h> 
 #include <netdb.h>
+#include <pthread.h>
 
 #define REQUEST_BUF_SIZE 8192
 
@@ -128,6 +129,66 @@ int send_all(int fd, const char *buf, size_t len) {
     return 0;
 }
 
+void *handle_client (void *arg) {
+    int client_fd = *(int *)arg;
+    free(arg);
+
+    unsigned long tid = (unsigned long)pthread_self();
+    printf("[tid=%lu] принят client_fd = %d\n", tid, client_fd);
+
+    char request[REQUEST_BUF_SIZE];
+    size_t total = 0;
+
+    while (total < sizeof(request) - 1) {
+        ssize_t n = recv(client_fd, request + total, sizeof(request) - 1 - total, 0);
+        if (n <= 0) break;
+        total += (size_t)n;
+        if (total >= 4 && memcmp(request + total -4, "\r\n\r\n", 4) == 0) break;
+    }
+    request[total] = '\0';
+
+    printf("[tid=%lu] получено %zu байт запроса\n", tid, total);
+
+    http_request_t req;
+    if (parse_request(request, &req) != 0) {
+        printf("[tid=%lu] ошибка парсинга\n", tid);
+        const char *err = "HTTP/1.0 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+        send_all(client_fd, err, strlen(err));
+        close(client_fd);
+        return NULL;
+    }
+    
+    printf("[tid=%lu] запрос: %s %s:%d%s\n", tid, req.method, req.host, req.port, req.path);
+
+    int remote_fd = connect_to_host(req.host, req.port);
+    if (remote_fd == -1) {
+        const char *err = "HTTP/1.0 502 Bas Gateway\r\nContent-Length: 0\r\n\r\n";
+        send_all(client_fd, err, strlen(err));
+        close(client_fd);
+        return NULL;
+    } 
+
+    char fwd[4096];
+    int flen = snprintf(fwd, sizeof(fwd), "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n", req.path, req.host);
+        
+    if (send_all(remote_fd, fwd, (size_t)flen) == 0) {
+        char buf[4096];
+        ssize_t n;
+        size_t total_bytes = 0;
+        while ((n = recv(remote_fd, buf, sizeof(buf), 0)) > 0) {
+            if (send_all(client_fd, buf, (size_t)n) != 0) break;
+            total_bytes += (size_t)n;
+        }
+        printf("Переслано %zu байт от %s\n", total_bytes, req.host);
+    } else {
+        fprintf(stderr, "send_all к remote_fd failed\n");
+    }
+
+    close(remote_fd);
+    close(client_fd);
+    return NULL;
+}
+
 int main(void) {
 
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -168,61 +229,23 @@ int main(void) {
         }
         printf("принято соединение client_fd = %d, клиент = %s\n", client_fd, inet_ntoa(client_addr.sin_addr));
 
-        char request[REQUEST_BUF_SIZE];
-        size_t total = 0;
-
-        while (total < sizeof(request) - 1) {
-            ssize_t n = recv(client_fd, request + total, sizeof(request) - 1 - total, 0);
-            if (n <= 0) {
-                break;
-            }
-            total += (size_t)n;
-
-            if (total >= 4 && memcmp(request + total -4, "\r\n\r\n", 4) == 0) {
-                break;
-            }
+        int *arg = malloc(sizeof(int));
+        if (!arg) {
+            close(client_fd);
+            continue;
         }
+        *arg = client_fd;
 
-        request[total] = '\0';
-
-        printf("Получен запрос (%zu байт)\n", total);
-        printf("%s\n", request);
-
-        http_request_t req;
-        if (parse_request(request, &req) != 0) {
-            printf("ошибка парсинга\n");
-            const char *err = "HTTP/1.0 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
-            send_all(client_fd, err, strlen(err));
-        } else {
-            printf("Разобранный запрос\n    Метод: %s\n    Хост: %s\n    Порт: %d\n    Путь: %s\n ", req.method, req.host, req.port, req.path);
-
-            int remote_fd = connect_to_host(req.host, req.port);
-            if (remote_fd == -1) {
-                const char *err = "HTTP/1.0 502 Bas Gateway\r\nContent-Length: 0\r\n\r\n";
-                send_all(client_fd, err, strlen(err));
-            } else {
-                char fwd[4096];
-                int flen = snprintf(fwd, sizeof(fwd), "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n", req.path, req.host);
-                
-                if (send_all(remote_fd, fwd, (size_t)flen) == 0) {
-                    char buf[4096];
-                    ssize_t n;
-                    size_t total_bytes = 0;
-                    while ((n = recv(remote_fd, buf, sizeof(buf), 0)) > 0) {
-                        if (send_all(client_fd, buf, (size_t)n) != 0) break;
-                        total_bytes += (size_t)n;
-                    }
-                    printf("Переслано %zu байт от %s\n", total_bytes, req.host);
-                } else {
-                    fprintf(stderr, "send_all к remote_fd failed\n");
-                }
-
-                close(remote_fd);
-            }
+        pthread_t tid;
+        if (pthread_create(&tid, NULL, handle_client, arg) != 0) {
+            perror("pthread_create");
+            close(client_fd);
+            free(arg);
+            continue;
         }
-
-        close(client_fd);
+        pthread_detach(tid);
     }
+
     close(server_fd);
     return 0;
 }
