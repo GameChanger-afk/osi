@@ -4,6 +4,8 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 
+#define REQUEST_BUF_SIZE 8192
+
 int main(void) {
 
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -42,6 +44,26 @@ int main(void) {
         exit(EXIT_FAILURE);
     }
     printf("принято соединение client_fd = %d, клиент = %s\n", client_fd, inet_ntoa(client_addr.sin_addr));
+
+    char request[REQUEST_BUF_SIZE];
+    size_t total = 0;
+
+    while (total < sizeof(request) - 1) {
+        ssize_t n = recv(client_fd, request + total, sizeof(request) - 1 - total, 0);
+        if (n <= 0) {
+            break;
+        }
+        total += (size_t)n;
+
+        if (total >= 4 && memcmp(request + total -4, "\r\n\r\n", 4) == 0) {
+            break;
+        }
+    }
+
+    request[total] = '\0';
+
+    printf("Получен запрос (%zu байт)\n", total);
+    printf("%s\n", request);
 
     close(client_fd);
     close(server_fd);
