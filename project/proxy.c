@@ -4,6 +4,7 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <strings.h> 
+#include <netdb.h>
 
 #define REQUEST_BUF_SIZE 8192
 
@@ -85,6 +86,48 @@ int parse_request(const char *buf, http_request_t *req) {
     return 0;
 }
 
+int connect_to_host(const char *host, int port) {
+    struct addrinfo hints, *res, *p;
+    int sockfd = -1;
+    char port_str[8];
+
+    snprintf(port_str, sizeof(port_str), "%d", port);
+
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+
+    int rc = getaddrinfo(host, port_str, &hints, &res);
+    if (rc != 0) {
+        fprintf(stderr, "getaddrinfo(%s): %s\n", host, gai_strerror(rc));
+        return -1;
+    }
+
+    for (p = res; p != NULL; p = p->ai_next) {
+        sockfd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (sockfd == -1) continue;
+
+        if (connect(sockfd, p->ai_addr, p->ai_addrlen) == 0) {
+            break;
+        }
+        close(sockfd);
+        sockfd = -1;
+    }
+
+    freeaddrinfo(res);
+    return sockfd;
+}
+
+int send_all(int fd, const char *buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, buf + sent, len - sent, 0);
+        if (n <= 0) return -1;
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
 int main(void) {
 
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -148,10 +191,35 @@ int main(void) {
         http_request_t req;
         if (parse_request(request, &req) != 0) {
             printf("ошибка парсинга\n");
+            const char *err = "HTTP/1.0 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+            send_all(client_fd, err, strlen(err));
         } else {
             printf("Разобранный запрос\n    Метод: %s\n    Хост: %s\n    Порт: %d\n    Путь: %s\n ", req.method, req.host, req.port, req.path);
-        }
 
+            int remote_fd = connect_to_host(req.host, req.port);
+            if (remote_fd == -1) {
+                const char *err = "HTTP/1.0 502 Bas Gateway\r\nContent-Length: 0\r\n\r\n";
+                send_all(client_fd, err, strlen(err));
+            } else {
+                char fwd[4096];
+                int flen = snprintf(fwd, sizeof(fwd), "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n", req.path, req.host);
+                
+                if (send_all(remote_fd, fwd, (size_t)flen) == 0) {
+                    char buf[4096];
+                    ssize_t n;
+                    size_t total_bytes = 0;
+                    while ((n = recv(remote_fd, buf, sizeof(buf), 0)) > 0) {
+                        if (send_all(client_fd, buf, (size_t)n) != 0) break;
+                        total_bytes += (size_t)n;
+                    }
+                    printf("Переслано %zu байт от %s\n", total_bytes, req.host);
+                } else {
+                    fprintf(stderr, "send_all к remote_fd failed\n");
+                }
+
+                close(remote_fd);
+            }
+        }
 
         close(client_fd);
     }
