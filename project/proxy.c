@@ -222,24 +222,54 @@ void *handle_client (void *arg) {
 
     if(entry) {
         pthread_mutex_unlock(&cache_mutex);
-        printf("[tid=%lu] HIT %s\n", tid, req.url);
+        printf("[tid=%lu] HIT %s (стриминг)\n", tid, req.url);
+
+        size_t last_sent = 0;
+        int failed = 0;
 
         pthread_mutex_lock(&entry->mutex);
-        while (!entry->is_complete && !entry->failed) {
-            pthread_cond_wait(&entry->cond, &entry->mutex);
+        while (1) {
+            while (entry->received_size == last_sent && !entry->is_complete && !entry->failed) {
+                pthread_cond_wait(&entry->cond, &entry->mutex);
+            }
+
+            size_t to_send = entry->received_size - last_sent;
+            int failed = entry->failed;
+            int done = entry->is_complete;
+
+            char *chunk = NULL;
+            if (to_send > 0) {
+                chunk = malloc(to_send);
+                if (chunk) {
+                    memcpy(chunk, entry->data + last_sent, to_send);
+                    last_sent = entry->received_size;
+                } else {
+                    fprintf(stderr, "[tid=%lu] malloc(%zu) failed\n", tid, to_send);
+                    last_sent = entry->received_size;  
+                }
+            }
+
+            pthread_mutex_unlock(&entry->mutex);
+
+            if (chunk) {
+                int rc = send_all(client_fd, chunk, to_send);
+                free(chunk);
+                if (rc != 0){
+                    pthread_mutex_lock(&entry->mutex);
+                    break;
+                }
+            }
+
+            pthread_mutex_lock(&entry->mutex);
+            if (failed || done) break;
         }
-        int failed = entry->failed;
-        size_t size = entry->received_size;
-        char *data = entry->data;
         pthread_mutex_unlock(&entry->mutex);
 
-        if (failed) {
+        printf("[tid=%lu] HIT стриминг завершён: отдано %zu байт\n", tid, last_sent);
+        if (failed && last_sent == 0) {
             const char *err = "HTTP/1.0 502 Bad Gateaway\r\nComtent-Length: 0\r\n\r\n";
             send_all(client_fd, err, strlen(err));
-        } else {
-            send_all(client_fd, data, size);
-            printf("[tid=%lu] HIT отдано %zu байт\n", tid, size);
-        }
+        } 
         close(client_fd);
         return NULL;
     }
