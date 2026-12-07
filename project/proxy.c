@@ -10,6 +10,10 @@
 #define REQUEST_BUF_SIZE 8192
 #define MAX_URL_LEN 8192
 
+static const char ERR_400[] = "HTTP/1.0 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+static const char ERR_500[] = "HTTP/1.0 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
+static const char ERR_502[] = "HTTP/1.0 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
+
 typedef struct {
     char method[16];
     char url[MAX_URL_LEN];
@@ -208,8 +212,7 @@ void *handle_client (void *arg) {
     http_request_t req;
     if (parse_request(request, &req) != 0) {
         printf("[tid=%lu] ошибка парсинга\n", tid);
-        const char *err = "HTTP/1.0 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
-        send_all(client_fd, err, strlen(err));
+        send_all(client_fd, ERR_400, sizeof(ERR_400) - 1);
         close(client_fd);
         return NULL;
     }
@@ -266,8 +269,7 @@ void *handle_client (void *arg) {
 
         printf("[tid=%lu] HIT стриминг завершён: отдано %zu байт\n", tid, last_sent);
         if (failed && last_sent == 0) {
-            const char *err = "HTTP/1.0 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
-            send_all(client_fd, err, strlen(err));
+            send_all(client_fd, ERR_502, sizeof(ERR_502) - 1);
         } 
         close(client_fd);
         return NULL;
@@ -276,8 +278,7 @@ void *handle_client (void *arg) {
     entry = cache_create(req.url);
     pthread_mutex_unlock(&cache_mutex);
     if(!entry) {
-        const char *err = "HTTP/1.0 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
-        send_all(client_fd, err, strlen(err));
+        send_all(client_fd, ERR_500, sizeof(ERR_500) - 1);
         close(client_fd);
         return NULL;
     }
@@ -291,8 +292,7 @@ void *handle_client (void *arg) {
         pthread_cond_broadcast(&entry->cond);
         pthread_mutex_unlock(&entry->mutex);
 
-        const char *err = "HTTP/1.0 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
-        send_all(client_fd, err, strlen(err));
+        send_all(client_fd, ERR_502, sizeof(ERR_502) - 1);
         close(client_fd);
         return NULL;
     } 
@@ -307,8 +307,7 @@ void *handle_client (void *arg) {
         pthread_cond_broadcast(&entry->cond);
         pthread_mutex_unlock(&entry->mutex);
 
-        const char *err = "HTTP/1.0 502 Bad Gateaway\r\nContent-Length: 0\r\n\r\n";
-        send_all(client_fd, err, strlen(err));
+        send_all(client_fd, ERR_502, sizeof(ERR_502) - 1);
         close(remote_fd);
         close(client_fd);
         return NULL;
