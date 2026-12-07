@@ -6,7 +6,6 @@
 #include <strings.h> 
 #include <netdb.h>
 #include <pthread.h>
-#include <errno.h>
 
 #define REQUEST_BUF_SIZE 8192
 #define MAX_URL_LEN 8192
@@ -234,7 +233,7 @@ void *handle_client (void *arg) {
             }
 
             size_t to_send = entry->received_size - last_sent;
-            int failed = entry->failed;
+            failed = entry->failed;
             int done = entry->is_complete;
 
             char *chunk = NULL;
@@ -267,7 +266,7 @@ void *handle_client (void *arg) {
 
         printf("[tid=%lu] HIT стриминг завершён: отдано %zu байт\n", tid, last_sent);
         if (failed && last_sent == 0) {
-            const char *err = "HTTP/1.0 502 Bad Gateaway\r\nComtent-Length: 0\r\n\r\n";
+            const char *err = "HTTP/1.0 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
             send_all(client_fd, err, strlen(err));
         } 
         close(client_fd);
@@ -292,7 +291,7 @@ void *handle_client (void *arg) {
         pthread_cond_broadcast(&entry->cond);
         pthread_mutex_unlock(&entry->mutex);
 
-        const char *err = "HTTP/1.0 502 Bas Gateway\r\nContent-Length: 0\r\n\r\n";
+        const char *err = "HTTP/1.0 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
         send_all(client_fd, err, strlen(err));
         close(client_fd);
         return NULL;
