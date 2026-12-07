@@ -6,15 +6,34 @@
 #include <strings.h> 
 #include <netdb.h>
 #include <pthread.h>
+#include <errno.h>
 
 #define REQUEST_BUF_SIZE 8192
+#define MAX_URL_LEN 8192
 
 typedef struct {
     char method[16];
+    char url[MAX_URL_LEN];
     char host[256];
     int port;
     char path[2048];
 } http_request_t;
+
+typedef struct cache_entry {
+    char url[MAX_URL_LEN];
+    char *data;
+    size_t received_size;
+    int is_complete;
+    int failed;
+
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+
+    struct cache_entry *next;
+} cache_entry_t;
+
+static cache_entry_t *cache_head = NULL;
+static pthread_mutex_t cache_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 int parse_request(const char *buf, http_request_t *req) {
     memset(req, 0, sizeof(*req));
@@ -84,6 +103,12 @@ int parse_request(const char *buf, http_request_t *req) {
         }
         if (req->host[0] == '\0') return -1;
     }
+
+    if (req->port == 80) {
+        snprintf(req->url, sizeof(req->url), "http://%s%s", req->host, req->path);
+    } else {
+        snprintf(req->url, sizeof(req->url), "http://%s:%d%s", req->host, req->port, req->path);
+    }
     return 0;
 }
 
@@ -129,12 +154,44 @@ int send_all(int fd, const char *buf, size_t len) {
     return 0;
 }
 
+static cache_entry_t *cache_find(const char *url){
+    for (cache_entry_t *e = cache_head; e; e = e -> next){
+        if (strcmp(e->url, url) == 0) return e;
+    }
+    return NULL;
+}
+
+static cache_entry_t *cache_create(const char *url) {
+    cache_entry_t *e = calloc(1, sizeof(*e));
+    if (!e) return NULL;
+
+    strncpy(e->url, url, MAX_URL_LEN - 1);
+    e->url[MAX_URL_LEN-1] = '\0';
+    e->data = NULL;
+    e->received_size = 0;
+    e->is_complete = 0;
+    e->failed = 0;
+
+    pthread_mutex_init(&e->mutex, NULL);
+    pthread_cond_init(&e->cond, NULL);
+
+    e->next = cache_head;
+    cache_head = e;
+    return e;
+}
+
+static void cache_entry_free(cache_entry_t *e) {
+    free(e->data);
+    pthread_mutex_destroy(&e->mutex);
+    pthread_cond_destroy(&e->cond);
+    free(e);
+}
+
 void *handle_client (void *arg) {
     int client_fd = *(int *)arg;
     free(arg);
 
     unsigned long tid = (unsigned long)pthread_self();
-    printf("[tid=%lu] принят client_fd = %d\n", tid, client_fd);
 
     char request[REQUEST_BUF_SIZE];
     size_t total = 0;
@@ -160,8 +217,51 @@ void *handle_client (void *arg) {
     
     printf("[tid=%lu] запрос: %s %s:%d%s\n", tid, req.method, req.host, req.port, req.path);
 
+    pthread_mutex_lock(&cache_mutex);
+    cache_entry_t *entry = cache_find(req.url);
+
+    if(entry) {
+        pthread_mutex_unlock(&cache_mutex);
+        printf("[tid=%lu] HIT %s\n", tid, req.url);
+
+        pthread_mutex_lock(&entry->mutex);
+        while (!entry->is_complete && !entry->failed) {
+            pthread_cond_wait(&entry->cond, &entry->mutex);
+        }
+        int failed = entry->failed;
+        size_t size = entry->received_size;
+        char *data = entry->data;
+        pthread_mutex_unlock(&entry->mutex);
+
+        if (failed) {
+            const char *err = "HTTP/1.0 502 Bad Gateaway\r\nComtent-Length: 0\r\n\r\n";
+            send_all(client_fd, err, strlen(err));
+        } else {
+            send_all(client_fd, data, size);
+            printf("[tid=%lu] HIT отдано %zu байт\n", tid, size);
+        }
+        close(client_fd);
+        return NULL;
+    }
+
+    entry = cache_create(req.url);
+    pthread_mutex_unlock(&cache_mutex);
+    if(!entry) {
+        const char *err = "HTTP/1.0 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
+        send_all(client_fd, err, strlen(err));
+        close(client_fd);
+        return NULL;
+    }
+    printf("[tid=%lu] MISS %s\n", tid, req.url);
+
     int remote_fd = connect_to_host(req.host, req.port);
     if (remote_fd == -1) {
+        pthread_mutex_lock(&entry->mutex);
+        entry->failed = 1;
+        entry->is_complete = 1;
+        pthread_cond_broadcast(&entry->cond);
+        pthread_mutex_unlock(&entry->mutex);
+
         const char *err = "HTTP/1.0 502 Bas Gateway\r\nContent-Length: 0\r\n\r\n";
         send_all(client_fd, err, strlen(err));
         close(client_fd);
@@ -171,18 +271,51 @@ void *handle_client (void *arg) {
     char fwd[4096];
     int flen = snprintf(fwd, sizeof(fwd), "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n", req.path, req.host);
         
-    if (send_all(remote_fd, fwd, (size_t)flen) == 0) {
-        char buf[4096];
-        ssize_t n;
-        size_t total_bytes = 0;
-        while ((n = recv(remote_fd, buf, sizeof(buf), 0)) > 0) {
-            if (send_all(client_fd, buf, (size_t)n) != 0) break;
-            total_bytes += (size_t)n;
-        }
-        printf("Переслано %zu байт от %s\n", total_bytes, req.host);
-    } else {
-        fprintf(stderr, "send_all к remote_fd failed\n");
+    if (send_all(remote_fd, fwd, (size_t)flen) != 0) {
+        pthread_mutex_lock(&entry->mutex);
+        entry->failed = 1;
+        entry->is_complete = 1;
+        pthread_cond_broadcast(&entry->cond);
+        pthread_mutex_unlock(&entry->mutex);
+
+        const char *err = "HTTP/1.0 502 Bad Gateaway\r\nContent-Length: 0\r\n\r\n";
+        send_all(client_fd, err, strlen(err));
+        close(remote_fd);
+        close(client_fd);
+        return NULL;
     }
+
+    char buf[4096];
+    ssize_t n;
+    size_t total_bytes = 0;
+
+    while ((n = recv(remote_fd, buf, sizeof(buf), 0)) > 0) {
+        pthread_mutex_lock(&entry->mutex);
+        char *new_data = realloc(entry->data, entry->received_size + (size_t)n);
+        if (!new_data) {
+            entry->failed = 1;
+            entry->is_complete = 1;
+            pthread_cond_broadcast(&entry->cond);
+            pthread_mutex_unlock(&entry->mutex);
+            break;
+        }
+        entry->data = new_data;
+        memcpy(entry->data + entry->received_size, buf, (size_t)n);
+        entry->received_size += (size_t)n;
+
+        pthread_cond_broadcast(&entry->cond);
+        pthread_mutex_unlock(&entry->mutex);
+
+        if (send_all(client_fd, buf, (size_t)n) != 0) break;
+        total_bytes += (size_t)n;
+    }
+
+    pthread_mutex_lock(&entry->mutex);
+    if (!entry->failed) entry->is_complete = 1;
+    pthread_cond_broadcast(&entry->cond);
+    pthread_mutex_unlock(&entry->mutex);
+
+    printf("[tid=%lu] загрузка %s завершена: %zu байт\n", tid, req.url, total_bytes);
 
     close(remote_fd);
     close(client_fd);
