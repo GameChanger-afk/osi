@@ -6,6 +6,8 @@
 #include <strings.h> 
 #include <netdb.h>
 #include <pthread.h>
+#include <signal.h>
+#include <sys/socket.h>
 
 #define REQUEST_BUF_SIZE 8192
 #define MAX_URL_LEN 8192
@@ -13,6 +15,17 @@
 static const char ERR_400[] = "HTTP/1.0 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
 static const char ERR_500[] = "HTTP/1.0 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
 static const char ERR_502[] = "HTTP/1.0 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
+
+static volatile sig_atomic_t g_stop = 0;
+static int g_server_fd = -1;
+
+static void on_sigint(int sig){
+    (void)sig;
+    g_stop = 1;
+    if (g_server_fd >= 0) {
+        shutdown(g_server_fd, SHUT_RDWR);
+    }
+}
 
 typedef struct {
     char method[16];
@@ -351,12 +364,21 @@ void *handle_client (void *arg) {
 }
 
 int main(void) {
+    signal(SIGPIPE, SIG_IGN);
+    
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sigint;
+    sa.sa_flags = 0;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
 
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd == -1) {
         perror("socket");
         exit(EXIT_FAILURE);
     }
+    g_server_fd = server_fd;
     printf("сокет создан, fd = %d\n", server_fd);
 
     int opt = 1;
@@ -380,11 +402,12 @@ int main(void) {
     }
     printf("слушаю на порту 80...\n");
 
-    while (1) {
+    while (!g_stop) {
         struct sockaddr_in client_addr;
         socklen_t client_len = sizeof(client_addr);
         int client_fd = accept(server_fd, (struct sockaddr *)&client_addr, &client_len);
         if (client_fd == -1) {
+            if (g_stop) break;
             perror("accept");
             continue;
         }
@@ -407,6 +430,24 @@ int main(void) {
         pthread_detach(tid);
     }
 
+    printf("\nЗакрываю слушающий сокет...\n");
+    g_server_fd = -1;
     close(server_fd);
+
+    sleep(1);
+
+    printf("Освобождаю кэш...\n");
+    pthread_mutex_lock(&cache_mutex);
+    cache_entry_t *e = cache_head;
+    while (e) {
+        cache_entry_t *next = e->next;
+        cache_entry_free(e);
+        e = next;
+    }
+    cache_head = NULL;
+    pthread_mutex_unlock(&cache_mutex);
+    pthread_mutex_destroy(&cache_mutex);
+
+    printf("Сервер корректно завершён.\n");
     return 0;
 }
